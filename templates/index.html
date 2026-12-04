@@ -666,7 +666,7 @@
 
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 12000);
+        const timer = setTimeout(() => controller.abort(), 35000);
 
         const [response] = await Promise.all([
           fetch('/chat', {
@@ -706,7 +706,7 @@
       } catch (err) {
         typingRow.remove();
         appendMessage(
-          'Não consegui receber resposta do servidor /chat a tempo. Confira o terminal do Uvicorn.',
+          'Não consegui receber resposta do servidor /chat a tempo. Tente novamente em instantes.',
           'bot',
           {
             agent: 'Asker · Agente 1 (Boas-vindas)',
