@@ -1,2 +1,1 @@
-# Asker-web
-AI Update 
+Versão do Asker com API Vercel integrada
