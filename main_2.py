@@ -11,8 +11,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Literal
+
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
@@ -27,6 +28,7 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 DB_PATH = Path("/tmp/asker.db") if IS_VERCEL else (BASE_DIR / "asker.db")
 SEED_DB_PATH = BASE_DIR / "asker.db"
+
 VERCEL_AI_URL = (
     os.getenv("VERCEL_AI_URL")
     or os.getenv("VERCEL_API_URL")
@@ -730,7 +732,10 @@ def init_db(force: bool = False) -> None:
         conn.commit()
 
     if kb_count < 5000:
-        build_database(DB_PATH)
+        try:
+            build_database(DB_PATH)
+        except TypeError:
+            build_database()
 
     _db_initialized = True
 
@@ -989,7 +994,7 @@ def _call_vercel_ai_sync(system_prompt: str, user_prompt: str) -> str:
     if not VERCEL_AI_URL and not VERCEL_AI_KEY:
         raise RuntimeError("API da Vercel não configurada")
 
-    endpoint = VERCEL_AI_URL or "[https://ai-gateway.vercel.sh/v1/chat/completions](https://ai-gateway.vercel.sh/v1/chat/completions)"
+    endpoint = VERCEL_AI_URL or "https://ai-gateway.vercel.sh/v1/chat/completions"
     payload = {
         "model": MODEL_NAME,
         "temperature": 0.3,
@@ -1204,7 +1209,12 @@ def on_startup():
 
 
 @app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
+@app.get("/api", response_class=HTMLResponse)
+@app.get("/api/index", response_class=HTMLResponse)
+@app.get("/{full_path:path}", response_class=HTMLResponse)
+async def catch_all_html(request: Request, full_path: str = ""):
+    if full_path in {"db-stats", "learned"} or full_path.startswith("api/"):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
     init_db()
     return templates.TemplateResponse(request=request, name="index.html")
 
@@ -1243,6 +1253,7 @@ async def get_learned_items():
 
 
 @app.post("/chat")
+@app.post("/api/chat")
 async def chat_endpoint(payload: ChatRequest):
     init_db()
     history = sessions_history.setdefault(payload.session_id, [])
