@@ -1209,16 +1209,13 @@ def on_startup():
 
 
 @app.get("/", response_class=HTMLResponse)
-@app.get("/api", response_class=HTMLResponse)
-@app.get("/api/index", response_class=HTMLResponse)
 @app.get("/{full_path:path}", response_class=HTMLResponse)
 async def catch_all_html(request: Request, full_path: str = ""):
-    if full_path in {"db-stats", "learned"} or full_path.startswith("api/"):
+    if full_path.startswith("api/"):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     init_db()
     return templates.TemplateResponse(request=request, name="index.html")
-
-
+    
 @app.get("/db-stats")
 async def db_stats():
     init_db()
