@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import time
 import unicodedata
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -330,6 +331,37 @@ def normalize_text(text: str) -> str:
     return " ".join(without_accents.split())
 
 
+# Horário de Brasília (o Brasil não tem horário de verão desde 2019).
+BRASILIA_TZ = timezone(timedelta(hours=-3))
+DIAS_SEMANA = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+         "agosto", "setembro", "outubro", "novembro", "dezembro"]
+
+# Perguntas cuja resposta muda com o tempo: não devem ser memorizadas.
+TIME_SENSITIVE_RE = re.compile(
+    r"\b(hoje|amanha|ontem|agora|horas?|horario atual|que dia|data atual|dia da semana|"
+    r"esta semana|essa semana|semana que vem|este mes|esse mes|mes que vem|este ano|esse ano)\b"
+)
+
+
+def current_date_text() -> str:
+    agora = datetime.now(BRASILIA_TZ)
+    return (
+        f"{DIAS_SEMANA[agora.weekday()]}, {agora.day} de {MESES[agora.month - 1]} "
+        f"de {agora.year}, {agora.strftime('%H:%M')} (horário de Brasília)"
+    )
+
+
+def should_learn(message: str) -> bool:
+    norm = normalize_text(message)
+    if TIME_SENSITIVE_RE.search(norm):
+        return False
+    # Sequências de 5+ dígitos costumam ser CPF, RA ou outros dados pessoais.
+    if re.search(r"\d{5,}", re.sub(r"[.\-/\s]", "", message)):
+        return False
+    return True
+
+
 def only_digits(text: str) -> str:
     return re.sub(r"\D", "", text)
 
@@ -594,6 +626,8 @@ def ensure_learning_tables(conn: sqlite3.Connection) -> None:
 
 
 def learn_from_interaction(message: str, agent_id: AgentId, topic: str, answer: str) -> None:
+    if not should_learn(message):
+        return
     variants = extract_question_variants(message)
     clean_ans = (answer or "").strip()
     if not variants or not clean_ans:
@@ -1066,7 +1100,10 @@ Agentes:
 - agent_7_servico_ao_aluno: biblioteca, estágios, atividades complementares, calendário acadêmico, campus."""
 
     context_text = "\n".join(history[-4:])
-    prompt = f"Histórico:\n{context_text}\n\nMensagem do usuário: {message}"
+    prompt = (
+        f"Data e hora atuais: {current_date_text()}.\n\n"
+        f"Histórico:\n{context_text}\n\nMensagem do usuário: {message}"
+    )
 
     raw_reply = _call_vercel_ai_sync(instruction, prompt)
     try:
