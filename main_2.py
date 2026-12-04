@@ -1208,14 +1208,6 @@ def on_startup():
     init_db()
 
 
-@app.get("/", response_class=HTMLResponse)
-@app.get("/{full_path:path}", response_class=HTMLResponse)
-async def catch_all_html(request: Request, full_path: str = ""):
-    if full_path.startswith("api/"):
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    init_db()
-    return templates.TemplateResponse(request=request, name="index.html")
-    
 @app.get("/db-stats")
 async def db_stats():
     init_db()
@@ -1449,3 +1441,13 @@ async def chat_endpoint(payload: ChatRequest):
         sentiment=sentiment,
         needs_human=needs_human,
     )
+
+
+# A rota "pega-tudo" fica por último para não engolir /db-stats, /learned e /api/*.
+@app.get("/", response_class=HTMLResponse)
+@app.get("/{full_path:path}", response_class=HTMLResponse)
+async def catch_all_html(request: Request, full_path: str = ""):
+    if full_path.startswith("api/"):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    init_db()
+    return templates.TemplateResponse(request=request, name="index.html")
