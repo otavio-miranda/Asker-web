@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import random
 import re
@@ -6,14 +7,13 @@ import shutil
 import sqlite3
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-from google import genai
-from google.genai import types
-from google.genai.errors import APIError, ServerError
 from pydantic import BaseModel
 
 from build_hyper_db import build_database
@@ -27,14 +27,24 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 DB_PATH = Path("/tmp/asker.db") if IS_VERCEL else (BASE_DIR / "asker.db")
 SEED_DB_PATH = BASE_DIR / "asker.db"
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-client = (
-    genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=25_000))
-    if GEMINI_API_KEY
-    else None
-)
-
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+VERCEL_AI_URL = (
+    os.getenv("VERCEL_AI_URL")
+    or os.getenv("VERCEL_API_URL")
+    or os.getenv("AI_GATEWAY_URL")
+    or ""
+).strip()
+VERCEL_AI_KEY = (
+    os.getenv("VERCEL_AI_KEY")
+    or os.getenv("VERCEL_API_KEY")
+    or os.getenv("AI_GATEWAY_API_KEY")
+    or os.getenv("OPENAI_API_KEY")
+    or ""
+).strip()
+MODEL_NAME = (
+    os.getenv("VERCEL_AI_MODEL")
+    or os.getenv("AI_MODEL")
+    or "openai/gpt-4o-mini"
+).strip()
 REQUEST_TIMEOUT_SECONDS = 25.0
 _db_initialized = False
 
@@ -963,40 +973,85 @@ def search_db(message: str) -> tuple[AgentId, str, str, int] | None:
     return None
 
 
-def _generate_once_sync(contents: str, config: types.GenerateContentConfig):
-    if client is None:
-        raise RuntimeError("GEMINI_API_KEY não configurada")
+def _extract_json_object(raw_text: str) -> str:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
+
+
+def _call_vercel_ai_sync(system_prompt: str, user_prompt: str) -> str:
+    if not VERCEL_AI_URL and not VERCEL_AI_KEY:
+        raise RuntimeError("API da Vercel não configurada")
+
+    endpoint = VERCEL_AI_URL or "[https://ai-gateway.vercel.sh/v1/chat/completions](https://ai-gateway.vercel.sh/v1/chat/completions)"
+    payload = {
+        "model": MODEL_NAME,
+        "temperature": 0.3,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    if VERCEL_AI_KEY:
+        headers["Authorization"] = f"Bearer {VERCEL_AI_KEY}"
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+
     for attempt in range(2):
         try:
-            return client.models.generate_content(
-                model=MODEL_NAME,
-                contents=contents,
-                config=config,
-            )
-        except (ServerError, APIError) as exc:
-            status = getattr(exc, "status_code", None)
-            if status == 503 and attempt == 0:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                choices = body.get("choices") or []
+                if choices:
+                    msg = choices[0].get("message") or {}
+                    content = msg.get("content")
+                    if isinstance(content, str) and content.strip():
+                        return content.strip()
+                if isinstance(body.get("reply"), str) and body["reply"].strip():
+                    return body["reply"].strip()
+                if isinstance(body.get("text"), str) and body["text"].strip():
+                    return body["text"].strip()
+                raise RuntimeError("Resposta vazia da API da Vercel")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 502, 503, 504) and attempt == 0:
                 time.sleep(0.4)
                 continue
-            raise
+            detail = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code} na API da Vercel: {detail}") from exc
 
 
 def _classify_and_answer_sync(message: str, history: list[str]) -> RouteDecision:
-    if client is None:
+    if not VERCEL_AI_URL and not VERCEL_AI_KEY:
         return RouteDecision(
             target_agent="agent_1_generalista",
             topic="atendimento-geral",
             sentiment="neutro",
             needs_human=False,
-            direct_reply=(
-                "Estou operando sem chave GEMINI_API_KEY configurada na Vercel. "
-                "Adicione GEMINI_API_KEY nas Environment Variables do projeto para respostas livres com IA."
-            ),
+            direct_reply=NOT_UNDERSTOOD_REPLY,
         )
 
     instruction = """Você é o assistente acadêmico Asker.
 Responda de forma útil, clara e objetiva em português para qualquer pergunta do usuário, mesmo que não esteja previamente programada.
-Classifique a mensagem em um dos agentes abaixo, defina um slug curto em `topic`, `sentiment`, `needs_human` (marque true apenas se o usuário pedir explicitamente para falar com um atendente/humano) e escreva a resposta completa no campo `direct_reply`:
+Classifique a mensagem em um dos agentes abaixo e responda SOMENTE em JSON válido com as chaves:
+- target_agent: um de "agent_1_generalista", "agent_2_financeiro", "agent_3_vida_academica", "agent_4_secretario", "agent_5_suporte_tecnologico", "agent_6_ingresso_comercial", "agent_7_servico_ao_aluno"
+- topic: slug curto em minúsculas com hífen
+- sentiment: um de "positivo", "neutro", "negativo", "urgente"
+- needs_human: booleano (true apenas se pedir explicitamente falar com atendente/humano)
+- direct_reply: resposta completa e útil em português para o usuário
+
+Agentes:
 - agent_1_generalista: saudações ou dúvidas gerais fora de um setor específico.
 - agent_2_financeiro: fatura, boleto, vencimento, débitos, negociação, descontos, comprovantes, rematrícula, pagamentos.
 - agent_3_vida_academica: histórico, notas, frequência/faltas, quadro de aulas, trancar matrícula, aproveitamento, formatura.
@@ -1008,16 +1063,18 @@ Classifique a mensagem em um dos agentes abaixo, defina um slug curto em `topic`
     context_text = "\n".join(history[-4:])
     prompt = f"Histórico:\n{context_text}\n\nMensagem do usuário: {message}"
 
-    response = _generate_once_sync(
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=instruction,
-            response_mime_type="application/json",
-            response_schema=RouteDecision,
-            temperature=0.3,
-        ),
-    )
-    return RouteDecision.model_validate_json(response.text)
+    raw_reply = _call_vercel_ai_sync(instruction, prompt)
+    try:
+        parsed_json = _extract_json_object(raw_reply)
+        return RouteDecision.model_validate_json(parsed_json)
+    except Exception:
+        return RouteDecision(
+            target_agent="agent_1_generalista",
+            topic="resposta-api-vercel",
+            sentiment="neutro",
+            needs_human=False,
+            direct_reply=raw_reply,
+        )
 
 
 def _ask_identifier_response(
@@ -1359,14 +1416,14 @@ async def chat_endpoint(payload: ChatRequest):
             else:
                 raw_reply = (decision.direct_reply or "").strip() or NOT_UNDERSTOOD_REPLY
         except Exception as exc:
-            print(f"ERRO GEMINI: {exc}")
+            print(f"ERRO API VERCEL: {exc}")
             chosen_agent = "agent_1_generalista"
             topic = "nao-entendido"
             needs_human = False
             sentiment = "neutro"
             raw_reply = NOT_UNDERSTOOD_REPLY
 
-        if client is not None and not needs_human and raw_reply != NOT_UNDERSTOOD_REPLY:
+        if (VERCEL_AI_URL or VERCEL_AI_KEY) and not needs_human and raw_reply != NOT_UNDERSTOOD_REPLY:
             learn_from_interaction(payload.message, chosen_agent, topic, raw_reply)
 
         reply = attach_followup(
